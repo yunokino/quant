@@ -10,4 +10,4 @@ wheels/
 .venv
 */
 
-!./github/workflows/venv/
+!./github/workflows/trade.yml
