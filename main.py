@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 import torch
 import torch.nn as nn
+import yfinance as yf # 需要在 action 中添加这个包
 import matplotlib.pyplot as plt
 import gymnasium as gym
 from gymnasium import spaces
@@ -97,26 +98,35 @@ class CSSCEnv(gym.Env):
 
 # --- 3. 数据预处理 ---
 def prepare_data():
-    df = ak.stock_zh_a_hist(symbol="600150", period="daily", start_date="20160101", adjust="qfq")
-    df.columns = ['date', 'open', 'close', 'high', 'low', 'volume', 'amount', 'amplitude', 'pct_chg', 'turnover', 'last_close']
+    print("正在从 Yahoo Finance 获取数据...")
+    # 600150 在雅虎财经的代码是 600150.SS (上证)
+    symbol = "600150.SS"
+    df = yf.download(symbol, start="2016-01-01")
     
-    # 增加技术指标
+    # 将格式转换为我们脚本需要的格式
+    df = df.reset_index()
+    df.columns = ['date', 'close', 'high', 'low', 'open', 'volume'] # 简化列名
+    
+    # 计算涨跌幅
+    df['pct_chg'] = df['close'].pct_change() * 100
+    
+    # 增加技术指标 (和之前逻辑一样)
     df['ma5'] = df['close'].rolling(5).mean()
-    # RSI
     delta = df['close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
     df['rsi'] = 100 - (100 / (1 + gain/loss))
-    # MACD
     df['macd'] = df['close'].ewm(span=12).mean() - df['close'].ewm(span=26).mean()
     
     df = df.fillna(0)
-    # 简单归一化
+    # 归一化
     cols = ['open', 'high', 'low', 'close', 'volume', 'rsi', 'macd', 'ma5']
     df[cols] = (df[cols] - df[cols].mean()) / df[cols].std()
     
+    # 雅虎数据没有 date 字符串，转一下方便后面切片
+    df['date'] = df['date'].dt.strftime('%Y-%m-%d')
+    
     return df
-
 # --- 4. 执行 ---
 if __name__ == "__main__":
     df = prepare_data()

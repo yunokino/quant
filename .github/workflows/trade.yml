@@ -1,6 +1,8 @@
 name: Advanced Trading AI
 
 on:
+  push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -15,8 +17,7 @@ jobs:
 
       - name: Install Dependencies and Run
         run: |
-          # 在云端直接安装所有重型依赖
-          uv run --with pandas --with numpy --with torch --with akshare --with matplotlib --with gymnasium --with stable-baselines3 --with shimmy main.py
+          uv run --with pandas --with numpy --with torch --with yfinance --with matplotlib --with gymnasium --with stable-baselines3 --with shimmy main.py
 
       - name: Upload Plot
         uses: actions/upload-artifact@v4
