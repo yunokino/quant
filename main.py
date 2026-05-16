@@ -1,200 +1,150 @@
 import os
-import time
-import argparse
-
-# 如果环境中设置了 HTTP(S) 代理，requests 可能会通过该代理失败，先清除常见的代理环境变量
-for _var in ('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
-	os.environ.pop(_var, None)
-
 import akshare as ak
-import requests
-import re
-import math
 import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+import gymnasium as gym
+from gymnasium import spaces
+from stable_baselines3 import PPO
+from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
+# --- 1. Transformer 特征提取器 ---
+class TransformerExtractor(BaseFeaturesExtractor):
+    def __init__(self, observation_space: spaces.Box, features_dim: int = 128):
+        super().__init__(observation_space, features_dim)
+        self.window_size = 10  # 观察过去10天的序列
+        self.num_features = 8  # OHLCV + 3项技术指标
+        
+        # Transformer 层
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=self.num_features, nhead=4, dim_feedforward=256, batch_first=True
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=2)
+        
+        # 展平后进入全连接层
+        self.fc = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(self.num_features * self.window_size + 3, features_dim), # +3 是账户状态
+            nn.ReLU()
+        )
 
-def get_a_share_spot():
-	"""获取 A 股当前行情（含总市值），返回 DataFrame。"""
-	# 使用腾讯快照批量扫描常见编号段，解析出名称/代码/总市值（单位：亿元）
-	print('使用腾讯快照批量扫描股票编码以获取市值（可能需要一些时间）...')
+    def forward(self, observations):
+        # 拆分时间序列特征和账户状态特征
+        # observations 形状: [batch, window_size * num_features + 3]
+        ts_data = observations[:, :80].view(-1, 10, 8)
+        acc_data = observations[:, 80:]
+        
+        # 过 Transformer
+        ts_feat = self.transformer(ts_data)
+        
+        # 合并特征
+        combined = torch.cat([ts_feat.reshape(ts_feat.size(0), -1), acc_data], dim=1)
+        return self.fc(combined)
 
-	def generate_candidate_codes():
-		codes = set()
-		# 常见 A 股编码段
-		for i in range(1, 4000):
-			codes.add(str(i).zfill(6))
-		for i in range(300000, 302000):
-			codes.add(str(i))
-		for i in range(600000, 604000):
-			codes.add(str(i))
-		for i in range(688000, 689000):
-			codes.add(str(i))
-		return sorted(codes)
+# --- 2. A 股 T+1 交易环境 ---
+class CSSCEnv(gym.Env):
+    def __init__(self, df, initial_balance=100000):
+        super().__init__()
+        self.df = df
+        self.initial_balance = initial_balance
+        self.window_size = 10
+        
+        # 动作: 0=观望, 1=买入, 2=卖出
+        self.action_space = spaces.Discrete(3)
+        # 观测: 10天*8特征 + 余额 + 可卖持仓 + 锁定持仓 = 83
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(83,), dtype=np.float32)
 
-	all_codes = generate_candidate_codes()
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.balance = self.initial_balance
+        self.shares_available = 0
+        self.shares_locked = 0
+        self.current_step = self.window_size
+        return self._get_obs(), {}
 
-	records = []
-	batch_size = 800
-	MV_INDEX = 44
-	for i in range(0, len(all_codes), batch_size):
-		batch = all_codes[i:i+batch_size]
-		try:
-			snaps = tencent_snapshot(batch)
-		except Exception as e:
-			print('腾讯快照请求失败:', e)
-			continue
-		for code, fields in snaps.items():
-			try:
-				name = fields[1]
-				# 市值位置推断为索引 44（单位：亿元）
-				mv_raw = fields[MV_INDEX] if len(fields) > MV_INDEX else ''
-				mv = None
-				if mv_raw and isinstance(mv_raw, str):
-					mv_raw = mv_raw.replace(',', '').strip()
-					try:
-						mv = float(mv_raw)
-					except:
-						mv = None
-				if mv is None or math.isnan(mv):
-					continue
-				records.append({'代码': code, '名称': name, '总市值': mv})
-			except Exception:
-				continue
-		time.sleep(0.2)
+    def _get_obs(self):
+        window = self.df.iloc[self.current_step-10:self.current_step]
+        # 选取 OHLCV + 指标
+        features = window[['open', 'high', 'low', 'close', 'volume', 'rsi', 'macd', 'ma5']].values.flatten()
+        acc_status = np.array([self.balance/100000, self.shares_available/1000, self.shares_locked/1000])
+        return np.concatenate([features, acc_status]).astype(np.float32)
 
-	if not records:
-		raise RuntimeError('未能通过腾讯快照获取到任何市值数据')
+    def step(self, action):
+        # T+1 逻辑
+        self.shares_available += self.shares_locked
+        self.shares_locked = 0
+        
+        price = self.df.iloc[self.current_step]['close']
+        pre_nav = self.balance + (self.shares_available + self.shares_locked) * price
+        
+        if action == 1 and self.balance > price * 105: # 买入
+            num = (self.balance * 0.999) // (price * 100) * 100
+            self.balance -= num * price * 1.0003
+            self.shares_locked = num
+        elif action == 2 and self.shares_available > 0: # 卖出
+            self.balance += self.shares_available * price * 0.9987
+            self.shares_available = 0
 
-	df = pd.DataFrame.from_records(records)
-	return df
+        self.current_step += 1
+        done = self.current_step >= len(self.df) - 1
+        
+        post_nav = self.balance + (self.shares_available + self.shares_locked) * price
+        reward = (post_nav - pre_nav) / pre_nav if pre_nav != 0 else 0
+        
+        return self._get_obs(), reward, done, False, {"nav": post_nav}
 
+# --- 3. 数据预处理 ---
+def prepare_data():
+    df = ak.stock_zh_a_hist(symbol="600150", period="daily", start_date="20160101", adjust="qfq")
+    df.columns = ['date', 'open', 'close', 'high', 'low', 'volume', 'amount', 'amplitude', 'pct_chg', 'turnover', 'last_close']
+    
+    # 增加技术指标
+    df['ma5'] = df['close'].rolling(5).mean()
+    # RSI
+    delta = df['close'].diff()
+    gain = (delta.where(delta > 0, 0)).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    df['rsi'] = 100 - (100 / (1 + gain/loss))
+    # MACD
+    df['macd'] = df['close'].ewm(span=12).mean() - df['close'].ewm(span=26).mean()
+    
+    df = df.fillna(0)
+    # 简单归一化
+    cols = ['open', 'high', 'low', 'close', 'volume', 'rsi', 'macd', 'ma5']
+    df[cols] = (df[cols] - df[cols].mean()) / df[cols].std()
+    
+    return df
 
-def filter_by_market_value(df, min_yi=20, max_yi=50):
-	"""筛选总市值在 [min_yi, max_yi] 亿元之间，且名称不含 ST/* 的正常股票。
+# --- 4. 执行 ---
+if __name__ == "__main__":
+    df = prepare_data()
+    train_df = df[df['date'] < '2023-01-01'].reset_index(drop=True)
+    test_df = df[df['date'] >= '2023-01-01'].reset_index(drop=True)
 
-	参数单位：亿元（用户提供的是 20-50 亿）。
-	"""
-	# 查找任意包含 '市值' 的列名，尽量兼容新浪/腾讯/东财等不同列名
-	mv_col = None
-	for c in df.columns:
-		if "市值" in c:
-			mv_col = c
-			break
-	if mv_col is None:
-		raise RuntimeError(f"未在行情表中找到包含 '市值' 的列，当前列: {list(df.columns)}")
+    env = CSSCEnv(train_df)
+    
+    # 配置 SB3 使用 Transformer 提取器
+    policy_kwargs = dict(
+        features_extractor_class=TransformerExtractor,
+        features_extractor_kwargs=dict(features_dim=128),
+    )
 
-	# 清洗并转换为数值，尽量把值转换为 '亿元' 单位
-	df = df.copy()
-	df[mv_col] = df[mv_col].astype(str).str.replace(',', '').str.replace('--', '')
-	df[mv_col] = df[mv_col].str.extract(r"([0-9\.]+)")
-	df[mv_col] = df[mv_col].astype(float)
+    model = PPO("MlpPolicy", env, policy_kwargs=policy_kwargs, verbose=1)
+    print("开始训练 (PPO + Transformer)...")
+    model.learn(total_timesteps=100000)
 
-	# 根据列名判断单位：如果列名中含 '万' 且不含 '亿'，则把万单位转换为亿元（/10000）
-	colname = mv_col.lower()
-	if '万' in colname and '亿' not in colname:
-		df[mv_col] = df[mv_col] / 10000.0
-	elif '元' in colname and '亿' not in colname and '万' not in colname:
-		# 如果看起来是以元为单位，除以 1e8 转为亿元
-		df[mv_col] = df[mv_col] / 1e8
-	# 否则假定已为亿元单位
+    # 测试
+    test_env = CSSCEnv(test_df)
+    obs, _ = test_env.reset()
+    navs = []
+    for _ in range(len(test_df)-12):
+        action, _ = model.predict(obs, deterministic=True)
+        obs, reward, done, _, info = test_env.step(action)
+        navs.append(info['nav'])
 
-	# 过滤名称含 ST 或 * 的
-	if '名称' in df.columns:
-		mask_name = ~df['名称'].str.upper().str.contains(r'ST|\*', na=False)
-	else:
-		mask_name = ~df.index.to_series().astype(str).str.upper().str.contains(r'ST|\*')
-
-	mask_mv = df[mv_col].between(min_yi, max_yi)
-
-	result = df[mask_name & mask_mv]
-	return result
-
-
-def code_to_symbol(code: str) -> str:
-	code = code.strip()
-	if code.startswith('6'):
-		return 'sh' + code
-	return 'sz' + code
-
-
-def tencent_snapshot(codes):
-	"""通过 qt.gtimg.cn 批量获取腾讯快照，返回原始字段列表字典。
-
-	codes: iterable of 6-digit codes (no prefix). 返回 dict: code -> list_of_fields
-	"""
-	if not codes:
-		return {}
-	# 转换为带前缀的格式 sh/ sz
-	prefixed = [code_to_symbol(c) for c in codes]
-	url = 'https://qt.gtimg.cn/q=' + ','.join(prefixed)
-	r = requests.get(url, timeout=10)
-	r.encoding = 'utf-8'
-	lines = r.text.strip().splitlines()
-	out = {}
-	for line in lines:
-		# 每行为类似 v_sh600000="...~...~..." 的格式
-		m = re.match(r'v_([a-z]{2}\d{6})="(.*)";', line) or re.match(r'v_([a-z]{2}\d{6})="(.*)"', line)
-		if not m:
-			continue
-		sym = m.group(1)
-		body = m.group(2)
-		fields = body.split('~')
-		# 去掉前缀得到 6 位 code
-		code = sym[2:]
-		out[code] = fields
-	return out
-
-
-def fetch_and_save_daily(codes, out_dir='stock_data_daily', start_date='20240101', pause=0.5):
-	os.makedirs(out_dir, exist_ok=True)
-	for idx, code in enumerate(codes, 1):
-		symbol = code_to_symbol(code)
-		try:
-			print(f"[{idx}/{len(codes)}] 下载 {code} ({symbol}) 日线，起始: {start_date}")
-			df = ak.stock_zh_a_daily(symbol=symbol, start_date=start_date)
-			if df is None or df.empty:
-				print(f"  警告: 未获取到 {code} 的日线数据，跳过。")
-			else:
-				path = os.path.join(out_dir, f"{code}.csv")
-				df.to_csv(path, index=False)
-				print(f"  已保存: {path} (共 {len(df)} 行)")
-		except Exception as e:
-			print(f"  错误: 获取 {code} 时出错: {e}")
-		time.sleep(pause)
-
-
-def main(args):
-	print("获取 A 股行情并筛选总市值在 20-50 亿元之间的正常股票...")
-	spot = get_a_share_spot()
-	filtered = filter_by_market_value(spot, min_yi=20, max_yi=50)
-	if filtered.empty:
-		print("未找到符合条件的股票。")
-		return
-
-	codes = filtered['代码'].astype(str).str.zfill(6).tolist()
-	print(f"找到 {len(codes)} 支符合条件的股票，开始下载日线数据...")
-	fetch_and_save_daily(codes, out_dir=args.out_dir, start_date=args.start_date, pause=args.pause)
-	print("全部完成。")
-
-
-if __name__ == '__main__':
-	parser = argparse.ArgumentParser(description='下载 A 股市值在 20-50 亿元的股票日线数据 (从 2024-01-01 起)')
-	parser.add_argument('--out-dir', default='stock_data_daily', help='日线数据保存目录')
-	parser.add_argument('--start-date', default='20240101', help='起始日期，格式 YYYYMMDD')
-	parser.add_argument('--pause', type=float, default=0.5, help='每次请求间隔秒数，避免被限流')
-	parser.add_argument('--debug', action='store_true', help='调试模式：只获取腾讯快照并打印字段样例')
-	args = parser.parse_args()
-	if args.debug:
-		sample = ['600000','000001','600519']
-		print('Debug: 请求腾讯快照示例：', sample)
-		try:
-			snaps = tencent_snapshot(sample)
-			for code, fields in snaps.items():
-				print(code, '字段数:', len(fields))
-				for i, v in enumerate(fields):
-					print(f'  [{i}] {v}')
-				print('-' * 40)
-		except Exception as e:
-			print('调试请求失败:', e)
-	else:
-		main(args)
+    plt.figure(figsize=(10, 6))
+    plt.plot(navs)
+    plt.title("Transformer-PPO Backtest: CSSC (600150)")
+    plt.savefig("result.png")
