@@ -1,0 +1,25 @@
+name: Advanced Trading AI
+
+on:
+  workflow_dispatch:
+
+jobs:
+  heavy_train:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup UV
+        uses: astral-sh/setup-uv@v3
+
+      - name: Install Dependencies and Run
+        run: |
+          # 在云端直接安装所有重型依赖
+          uv run --with pandas --with numpy --with torch --with akshare --with matplotlib --with gymnasium --with stable-baselines3 --with shimmy main.py
+
+      - name: Upload Plot
+        uses: actions/upload-artifact@v4
+        with:
+          name: transformer-rl-result
+          path: result.png
